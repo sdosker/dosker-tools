@@ -3,6 +3,25 @@
 Todas as mudanças relevantes deste pacote ficam neste arquivo. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 
+## [0.12.0] - 2026-11-28
+
+### Adicionado
+
+- **Motion Time** no preview do Animator: num estado com Motion Time, o tempo da animação segue o parâmetro em vez de tocar sozinho, como no jogo. O slider da linha de tempo move o parâmetro.
+- Clips que animam uma constraint da Unity num objeto que só tem a VRC Constraint equivalente agora aparecem no preview, convertidos pela mesma tabela que o SDK usa no build.
+
+### Alterado
+
+- O tempo do preview segue o **Loop Time** de cada clip, como no jogo: clips sem loop param no último frame, inclusive dentro de blend trees, e os com loop continuam repetindo. O chip "Repetir" virou **"Recomeçar"**, desligado por padrão, para voltar o estado ao começo quando ele termina.
+- Trocar de estado começa a animação do zero.
+
+### Corrigido
+
+- Blend trees ficavam voltando ao começo em vez de parar no fim da animação.
+- Os parâmetros da blend tree começam no valor padrão do controller. Antes começavam no valor guardado pelo slider da blend tree, e um `Blend` fixo em 1 começava em 0, deixando uma blend tree Direct sem peso nenhum.
+- Objetos movidos por constraints (VRC ou da Unity) voltam à pose original ao parar o preview. Antes, o resultado da constraint com valores animados ficava na cena.
+- Dois estados com a mesma animação eram tratados como um só, mantendo o Motion Time, a velocidade e a layer do anterior.
+
 ## [0.11.0] - 2026-11-20
 
 ### Adicionado

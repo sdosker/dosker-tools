@@ -117,8 +117,14 @@ tree ou um clip na janela Animator, e a animação aparece no avatar da cena que
   clip é calculado pelo próprio Unity, para todos os tipos, inclusive Direct e blend trees aninhadas.
 - **Músculos:** clips humanoides animam o corpo por cima da pose da cena, respeitando a máscara humanoide da
   layer; o quadril fica no lugar e root motion e IK ficam de fora.
-- **Tempo:** tocar, pausar, arrastar a linha do tempo, velocidade e repetição. **Travar** mantém o preview
-  atual ao selecionar outra coisa. Um `.anim` selecionado no Project usa o controller da cena que o toca.
+- **Tempo:** tocar, pausar, arrastar a linha do tempo e velocidade. Como no jogo, cada clip segue o seu
+  *Loop Time*: os sem loop param no último frame e os com loop repetem. **Recomeçar** volta o estado ao
+  começo quando ele termina. Num estado com *Motion Time*, o tempo segue o parâmetro, e a linha do tempo move
+  esse parâmetro. **Travar** mantém o preview atual ao selecionar outra coisa. Um `.anim` selecionado no
+  Project usa o controller da cena que o toca.
+- **Constraints:** VRC Constraints e constraints da Unity resolvem com os valores animados. Um clip que anima
+  uma constraint da Unity num objeto com a VRC Constraint equivalente é convertido como no build do SDK. Os
+  objetos movidos por constraints voltam à pose original ao parar.
 
 Tudo passa pelo modo de animação do Unity, o mesmo do preview da janela Animation: os valores originais
 ficam guardados, nada é salvo no arquivo da cena e a cena não fica modificada. Tudo volta ao parar, ao

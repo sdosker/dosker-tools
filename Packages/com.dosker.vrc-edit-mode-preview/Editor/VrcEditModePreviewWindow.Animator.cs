@@ -112,6 +112,10 @@ public sealed partial class VrcEditModePreviewWindow
             public AnimatorController Controller;
             public Motion Motion;
             public AnimatorState State;
+            // Motion Time do estado: o parâmetro é o tempo normalizado, e o estado não toca sozinho.
+            public string TimeParameter;
+            // Algum clip com Loop Time: o tempo continua depois do fim.
+            public bool AnyLooping;
             public int LayerIndex = -1;
             public readonly List<Track> Tracks = new List<Track>();
             public readonly Dictionary<(GameObject, Type, string), int> TrackIndex = new Dictionary<(GameObject, Type, string), int>();
@@ -245,7 +249,8 @@ public sealed partial class VrcEditModePreviewWindow
         internal sealed class Preferences
         {
             public float speed = 1f;
-            public bool loop = true;
+            // Nome novo de propósito: o "loop" salvo antes vinha ligado e repetia clips que no jogo param no fim.
+            public bool restart;
             public bool followAnimator = true;
         }
 
@@ -253,6 +258,8 @@ public sealed partial class VrcEditModePreviewWindow
         internal static Type descriptorType;
         internal static Type animatorToolType;
         internal static MethodInfo getInputBlendValue;
+        internal static Type vrcConstraintType;
+        internal static MethodInfo substituteConstraintBinding;
         internal static bool sdkHooked;
 
         // Preview ligado é a única coisa que sobrevive a um reload de scripts: a pose volta a ser lida do zero.
@@ -262,7 +269,7 @@ public sealed partial class VrcEditModePreviewWindow
         [SerializeField] internal bool lockSelection;
 
         internal float speed = 1f;
-        internal bool loop = true;
+        internal bool restart;
         internal bool followAnimator = true;
 
         internal AnimationModeDriver driver;
@@ -275,6 +282,10 @@ public sealed partial class VrcEditModePreviewWindow
         internal readonly Dictionary<string, float> parameterValues = new Dictionary<string, float>();
         internal readonly Dictionary<string, float> animatorValues = new Dictionary<string, float>();
         internal readonly List<(AnimationClip Clip, float Weight)> weights = new List<(AnimationClip, float)>();
+        // Pose dos objetos movidos por constraints, lida antes da primeira amostra. A constraint escreve direto no
+        // Transform, fora do AnimationMode, e com o peso de volta a zero não desfaz o que escreveu.
+        internal readonly List<(Transform Transform, Vector3 Position, Quaternion Rotation, Vector3 Scale)> constraintPoses =
+            new List<(Transform, Vector3, Quaternion, Vector3)>();
         // Criado no primeiro uso: a API do Unity não pode ser chamada no construtor da janela.
         internal float[] muscleSums;
         internal float stateLength;
@@ -298,7 +309,7 @@ public sealed partial class VrcEditModePreviewWindow
             Instances.Add(this);
             var saved = DoskerSettings<Preferences>.Load(PrefsFile);
             speed = saved.speed;
-            loop = saved.loop;
+            restart = saved.restart;
             followAnimator = saved.followAnimator;
             ResolveTypes();
             HookSdkBuilds();
@@ -317,7 +328,7 @@ public sealed partial class VrcEditModePreviewWindow
 
         internal void Disable()
         {
-            DoskerSettings<Preferences>.Save(PrefsFile, new Preferences { speed = speed, loop = loop, followAnimator = followAnimator });
+            DoskerSettings<Preferences>.Save(PrefsFile, new Preferences { speed = speed, restart = restart, followAnimator = followAnimator });
             EndSession();
             StopPreviewMode();
             if (driver != null)
@@ -391,6 +402,7 @@ public sealed partial class VrcEditModePreviewWindow
             descriptorType = FindType(DescriptorTypeName);
             animatorToolType = FindType("UnityEditor.Graphs.AnimatorControllerTool");
             getInputBlendValue = typeof(BlendTree).GetMethod("GetInputBlendValue", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, new[] { typeof(string) }, null);
+            vrcConstraintType = FindType("VRC.Dynamics.VRCConstraintBase");
         }
 
         internal static Type FindType(string fullName)
@@ -1064,7 +1076,8 @@ public sealed partial class VrcEditModePreviewWindow
 
         internal bool SessionMatchesSelection()
         {
-            return session != null && session.Motion == selectedMotion && session.Controller == selectedController && session.Target.SameAs(chosenTarget);
+            // O estado conta: dois estados com a mesma animação podem ter Motion Time, velocidade ou layer diferentes.
+            return session != null && session.Motion == selectedMotion && session.State == selectedState && session.Controller == selectedController && session.Target.SameAs(chosenTarget);
         }
 
         internal void EndSession()
@@ -1079,6 +1092,14 @@ public sealed partial class VrcEditModePreviewWindow
 
         internal void BeginSession()
         {
+            // Outro estado começa do zero, como no jogo. Reler o mesmo (curvas editadas, avatar trocado) mantém o tempo.
+            if (session == null || session.Motion != selectedMotion || session.State != selectedState)
+            {
+                if (selectedState == null || !selectedState.timeParameterActive)
+                {
+                    normalizedTime = 0f;
+                }
+            }
             EndSession();
             StopPreviewMode();
             lastError = null;
@@ -1093,10 +1114,16 @@ public sealed partial class VrcEditModePreviewWindow
                 Controller = selectedController,
                 Motion = selectedMotion,
                 State = selectedState,
+                TimeParameter = selectedState != null && selectedState.timeParameterActive && !string.IsNullOrEmpty(selectedState.timeParameter)
+                    ? selectedState.timeParameter
+                    : null,
             };
             try
             {
                 BuildTracks(built);
+                var clips = new HashSet<AnimationClip>();
+                CollectClips(selectedMotion, clips, new HashSet<BlendTree>());
+                built.AnyLooping = clips.Any(clip => clip.isLooping);
                 built.Signature = ComputeSignature(selectedController, selectedMotion);
                 if (selectedMotion is BlendTree)
                 {
@@ -1215,6 +1242,10 @@ public sealed partial class VrcEditModePreviewWindow
         {
             var target = built.Target;
             var resolved = ResolveTarget(target, binding.path, binding.type);
+            if (resolved == null && TrySubstituteConstraintBinding(ref binding))
+            {
+                resolved = ResolveTarget(target, binding.path, binding.type);
+            }
             if (resolved == null)
             {
                 var path = string.IsNullOrEmpty(binding.path) ? "(root)" : binding.path;
@@ -1301,6 +1332,8 @@ public sealed partial class VrcEditModePreviewWindow
                 }
             }
 
+            RecordConstraintPoses(session.Target.Avatar);
+
             if (session.NeedsHumanoid)
             {
                 session.Handler.GetHumanPose(ref session.RestPose);
@@ -1312,6 +1345,88 @@ public sealed partial class VrcEditModePreviewWindow
                 RecordHumanBones(session, session.Target.Animator);
             }
             session.Prepared = true;
+        }
+
+        // Um clip que anima uma constraint da Unity num objeto que já tem a VRC equivalente: no build, o SDK e o
+        // VRCFury trocam o binding pelo da VRC Constraint, então o preview troca também. A tabela é a do próprio SDK.
+        internal static bool TrySubstituteConstraintBinding(ref EditorCurveBinding binding)
+        {
+            if (binding.type == null || !typeof(IConstraint).IsAssignableFrom(binding.type))
+            {
+                return false;
+            }
+            if (substituteConstraintBinding == null)
+            {
+                substituteConstraintBinding = FindType("VRC.SDK3.Avatars.AvatarDynamicsSetup")?.GetMethod("TryGetSubstituteAnimationBinding", BindingFlags.Static | BindingFlags.Public);
+                if (substituteConstraintBinding == null)
+                {
+                    return false;
+                }
+            }
+            var arguments = new object[] { binding.type, binding.propertyName, null, null, null };
+            try
+            {
+                if (!(bool)substituteConstraintBinding.Invoke(null, arguments) || !(arguments[2] is Type type) || !(arguments[3] is string property))
+                {
+                    return false;
+                }
+                binding.type = type;
+                binding.propertyName = property;
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        // Todas as constraints do avatar, VRC e da Unity: uma animação pode mudar a configuração delas ou só mover
+        // uma fonte, e nos dois casos o objeto que elas movem sai do lugar.
+        internal void RecordConstraintPoses(Transform avatar)
+        {
+            constraintPoses.Clear();
+            if (avatar == null)
+            {
+                return;
+            }
+            var seen = new HashSet<Transform>();
+            foreach (var component in avatar.GetComponentsInChildren<Component>(true))
+            {
+                Transform moved = null;
+                if (component is IConstraint)
+                {
+                    moved = component.transform;
+                }
+                else if (vrcConstraintType != null && vrcConstraintType.IsInstanceOfType(component))
+                {
+                    moved = vrcConstraintType.GetProperty("TargetTransform", BindingFlags.Instance | BindingFlags.Public)?.GetValue(component) as Transform;
+                    if (moved == null)
+                    {
+                        moved = component.transform;
+                    }
+                }
+                if (moved != null && seen.Add(moved))
+                {
+                    constraintPoses.Add((moved, moved.localPosition, moved.localRotation, moved.localScale));
+                }
+            }
+        }
+
+        // Depois de o AnimationMode devolver os valores animados. Escrito direto, como a própria constraint faz:
+        // não suja a cena nem cria Undo.
+        internal void RestoreConstraintPoses()
+        {
+            foreach (var (transform, position, rotation, scale) in constraintPoses)
+            {
+                if (transform != null)
+                {
+                    transform.localPosition = position;
+                    transform.localRotation = rotation;
+                    transform.localScale = scale;
+                }
+            }
+            constraintPoses.Clear();
+            EditorApplication.QueuePlayerLoopUpdate();
         }
 
         internal static bool IsDirectTransformProperty(string property)
@@ -1523,6 +1638,7 @@ public sealed partial class VrcEditModePreviewWindow
             if (OwnsPreviewMode)
             {
                 AnimationMode.StopAnimationMode(driver);
+                RestoreConstraintPoses();
                 SceneView.RepaintAll();
             }
             if (session != null)
@@ -1615,12 +1731,13 @@ public sealed partial class VrcEditModePreviewWindow
             }
 
             var changed = FollowAnimatorValues();
-            if (playing && stateLength > 0f)
+            if (session.TimeParameter != null)
             {
-                var stateSpeed = session.State != null ? Mathf.Abs(session.State.speed) : 1f;
-                normalizedTime += delta * speed * stateSpeed / stateLength;
-                normalizedTime = loop ? Mathf.Repeat(normalizedTime, 1f) : Mathf.Clamp01(normalizedTime);
-                changed = true;
+                changed |= FollowMotionTime();
+            }
+            else if (playing && stateLength > 0f)
+            {
+                changed |= AdvanceTime(delta);
             }
             if (Owner != null && Owner.IsSimulationActive)
             {
@@ -1660,10 +1777,13 @@ public sealed partial class VrcEditModePreviewWindow
                 var value = ReadAnimatorValue(tree, name);
                 if (!parameterValues.ContainsKey(name))
                 {
-                    parameterValues[name] = value;
+                    // Começa no padrão do controller, como no jogo: o slider da blend tree guarda um valor próprio,
+                    // e um "Blend" fixo em 1 começaria em 0, sem peso nenhum.
+                    var parameter = session.Controller?.parameters.FirstOrDefault(item => item.name == name && item.type == AnimatorControllerParameterType.Float);
+                    parameterValues[name] = parameter != null ? parameter.defaultFloat : value;
                     changed = true;
                 }
-                if (followAnimator && (!animatorValues.TryGetValue(name, out var previous) || !Mathf.Approximately(previous, value)))
+                if (followAnimator && animatorValues.TryGetValue(name, out var previous) && !Mathf.Approximately(previous, value))
                 {
                     parameterValues[name] = value;
                     changed = true;
@@ -1671,6 +1791,65 @@ public sealed partial class VrcEditModePreviewWindow
                 animatorValues[name] = value;
             }
             return changed;
+        }
+
+        // Como no jogo, o tempo do estado passa de 1: clips com Loop Time repetem, e os sem loop param no último
+        // frame. Sem nenhum clip com loop, o estado acaba no fim, e "Recomeçar" volta ao começo.
+        internal bool AdvanceTime(float delta)
+        {
+            var stateSpeed = session.State != null ? Mathf.Abs(session.State.speed) : 1f;
+            var next = normalizedTime + delta * speed * stateSpeed / stateLength;
+            if (next >= 1f)
+            {
+                if (restart)
+                {
+                    next = Mathf.Repeat(next, 1f);
+                }
+                else if (session.AnyLooping)
+                {
+                    // Fica acima de 1 para os clips sem loop, sem crescer para sempre.
+                    next = 1f + Mathf.Repeat(next - 1f, 1f);
+                }
+                else
+                {
+                    next = 1f;
+                }
+            }
+            if (Mathf.Approximately(next, normalizedTime))
+            {
+                return false;
+            }
+            normalizedTime = next;
+            return true;
+        }
+
+        // Com Motion Time, o tempo vem do parâmetro, como no Unity: começa no valor padrão do controller.
+        internal bool FollowMotionTime()
+        {
+            var name = session.TimeParameter;
+            if (!parameterValues.TryGetValue(name, out var value))
+            {
+                var parameter = session.Controller?.parameters.FirstOrDefault(item => item.name == name);
+                value = parameter?.defaultFloat ?? 0f;
+                parameterValues[name] = value;
+            }
+            if (Mathf.Approximately(normalizedTime, value))
+            {
+                return false;
+            }
+            normalizedTime = value;
+            return true;
+        }
+
+        // O tempo de um clip no tempo normalizado do estado. Fora de 0..1 (só com Motion Time), um clip sem loop
+        // fica parado na ponta, como no Unity.
+        internal static float ClipTime(AnimationClip clip, float normalized)
+        {
+            if (normalized < 0f || normalized > 1f)
+            {
+                normalized = clip.isLooping ? Mathf.Repeat(normalized, 1f) : Mathf.Clamp01(normalized);
+            }
+            return normalized * clip.length;
         }
 
         internal float ReadAnimatorValue(BlendTree tree, string name)
@@ -1724,7 +1903,7 @@ public sealed partial class VrcEditModePreviewWindow
                     continue;
                 }
                 total += weight;
-                var time = normalizedTime * clip.length;
+                var time = ClipTime(clip, normalizedTime);
                 foreach (var (index, curve) in data.Floats)
                 {
                     var track = session.Tracks[index];
@@ -1928,22 +2107,43 @@ public sealed partial class VrcEditModePreviewWindow
                 return;
             }
             EditorGUILayout.Space(4f);
+            var timeParameter = session?.TimeParameter;
             using (new EditorGUILayout.HorizontalScope())
             {
-                if (DoskerEditorUi.IconButton(playing ? "PauseButton" : "PlayButton", playing ? "❚❚" : "▶", playing ? Tr("Pausar o Animator", "Pause the Animator") : Tr("Tocar o Animator", "Play the Animator"), 22f))
+                using (new EditorGUI.DisabledScope(timeParameter != null))
                 {
-                    playing = !playing;
+                    if (DoskerEditorUi.IconButton(playing ? "PauseButton" : "PlayButton", playing ? "❚❚" : "▶", playing ? Tr("Pausar o Animator", "Pause the Animator") : Tr("Tocar o Animator", "Play the Animator"), 22f))
+                    {
+                        playing = !playing;
+                        // Tocar de novo um estado que já acabou recomeça do zero.
+                        if (playing && session != null && !session.AnyLooping && normalizedTime >= 1f)
+                        {
+                            normalizedTime = 0f;
+                            sampleRequested = true;
+                        }
+                    }
                 }
                 EditorGUI.BeginChangeCheck();
-                var time = GUILayout.HorizontalSlider(normalizedTime, 0f, 1f, GUILayout.ExpandWidth(true), GUILayout.Height(20f));
+                var time = GUILayout.HorizontalSlider(Mathf.Clamp01(normalizedTime), 0f, 1f, GUILayout.ExpandWidth(true), GUILayout.Height(20f));
                 if (EditorGUI.EndChangeCheck())
                 {
                     normalizedTime = time;
-                    playing = false;
+                    if (timeParameter != null)
+                    {
+                        parameterValues[timeParameter] = time;
+                    }
+                    else
+                    {
+                        playing = false;
+                    }
                     sampleRequested = true;
                 }
-                var seconds = normalizedTime * stateLength;
+                var seconds = Mathf.Clamp01(normalizedTime) * stateLength;
                 GUILayout.Label(string.Format(CultureInfo.InvariantCulture, "{0:0.00} / {1:0.00} s", seconds, stateLength), EditorStyles.miniLabel, GUILayout.Width(84f));
+            }
+            if (timeParameter != null)
+            {
+                GUILayout.Label(Tr("Motion Time: o tempo segue ", "Motion Time: time follows ") + timeParameter + Tr(", como no jogo.", ", as in game."), EditorStyles.miniLabel);
             }
             EditorGUILayout.Space(2f);
             using (new EditorGUILayout.HorizontalScope())
@@ -1951,8 +2151,9 @@ public sealed partial class VrcEditModePreviewWindow
                 DrawStatusPill();
                 lockSelection = DoskerEditorUi.ChipToggle(lockSelection, Tr("Travar", "Lock"), lockSelection ? "LockIcon-On" : "LockIcon", DoskerEditorUi.Yellow,
                     Tr("Continua no preview atual mesmo selecionando outro estado ou clip.", "Keeps the current preview even when you select another state or clip."));
-                loop = DoskerEditorUi.ChipToggle(loop, Tr("Repetir", "Loop"), "preAudioLoopOff", DoskerEditorUi.Cyan,
-                    Tr("Volta ao começo ao chegar no fim.", "Starts over when it reaches the end."));
+                restart = DoskerEditorUi.ChipToggle(restart, Tr("Recomeçar", "Restart"), "preAudioLoopOff", DoskerEditorUi.Cyan,
+                    Tr("Volta o estado ao começo ao chegar no fim. Desligado, é como no jogo: clips sem Loop Time param no último frame.",
+                        "Takes the state back to the start when it reaches the end. When off, it works as in game: clips without Loop Time stop on the last frame."));
                 followAnimator = DoskerEditorUi.ChipToggle(followAnimator, Tr("Seguir Animator", "Follow Animator"), "AnimatorController Icon", DoskerEditorUi.Purple,
                     Tr("Os parâmetros acompanham o slider da blend tree na janela Animator.", "Parameters follow the blend tree slider in the Animator window."));
                 speed = EditorGUILayout.Slider(speed, 0f, 2f, GUILayout.MinWidth(110f));
